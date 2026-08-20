@@ -379,6 +379,55 @@ def test_delete_document_removes_links_and_nulls_embedded_illustration(client):
     assert client.get(f"/links/{link['id']}").status_code == 404
 
 
+def test_delete_campaign_cascades_everything(client):
+    campaign = _make_campaign(client)
+    bible = _make_doc(client, campaign["id"], "campaign_bible", "The Bible")
+    char = client.post(f"/campaigns/{campaign['id']}/characters", json={"name": "Aria"}).json()
+    npc = client.post(f"/campaigns/{campaign['id']}/npcs", json={"name": "Villain"}).json()
+    link = client.post(
+        "/links",
+        json={"source_document_id": char["document"]["id"], "target_document_id": bible["id"], "relationship_type": "references"},
+    ).json()
+
+    resp = client.delete(f"/campaigns/{campaign['id']}")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "deleted"
+    assert body["deleted_documents"] == 3  # bible + character sheet + npc writeup
+
+    # campaign itself is gone
+    assert client.get(f"/campaigns/{campaign['id']}").status_code == 404
+    assert campaign["id"] not in [c["id"] for c in client.get("/campaigns").json()]
+
+    # every document, and everything document-scoped, is gone too
+    assert client.get(f"/documents/{bible['id']}").status_code == 404
+    assert client.get(f"/documents/{char['document']['id']}").status_code == 404
+    assert client.get(f"/documents/{npc['document']['id']}").status_code == 404
+    assert client.get(f"/links/{link['id']}").status_code == 404
+
+
+def test_delete_campaign_removes_campaign_level_assistant_chat(client):
+    """The Campaign Assistant's chat session has document_id=None, so it is
+    NOT touched by delete_document()'s per-document cascade -- this is the
+    campaign-level cleanup delete_campaign() has to do itself."""
+    campaign = _make_campaign(client)
+    resp = client.post(f"/campaigns/{campaign['id']}/assistant", json={"message": "Suggest a plot hook"})
+    assert resp.status_code == 200, resp.text
+
+    del_resp = client.delete(f"/campaigns/{campaign['id']}")
+    assert del_resp.status_code == 200
+
+    # campaign is gone, so its assistant history is unreachable -- the real
+    # assertion is that the DELETE call itself didn't error out on the
+    # orphaned document_id=None chat session/messages.
+    assert client.get(f"/campaigns/{campaign['id']}").status_code == 404
+
+
+def test_delete_campaign_missing_returns_404(client):
+    resp = client.delete("/campaigns/does-not-exist")
+    assert resp.status_code == 404
+
+
 # -------------------------------------------------------------------------- #
 # search / filter / sort
 # -------------------------------------------------------------------------- #

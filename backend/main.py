@@ -1155,6 +1155,46 @@ def patch_campaign(campaign_id: str, body: CampaignPatch, session: Session = Dep
     return _campaign_out(c)
 
 
+@app.delete("/campaigns/{campaign_id}")
+def delete_campaign(campaign_id: str, session: Session = Depends(db.get_session)):
+    """
+    Deletes a campaign and everything under it. Reuses delete_document()'s
+    cascade (versions, links, entity rows, entity-scoped illustrations,
+    document-scoped chat) for every document in the campaign, then cleans up
+    what's left at the campaign level: the campaign-level chat (e.g. the
+    Campaign Assistant thread, which has document_id=None so the per-document
+    cascade above never touches it), any illustrations that were generated
+    but never embedded in a document, export audit rows, and change-log
+    events. Irreversible -- there is no undo or trash/archive state.
+    """
+    campaign = _get_campaign(session, campaign_id)
+    campaign_name = campaign.name
+
+    doc_ids = [
+        d.id for d in session.exec(select(models.Document).where(models.Document.campaign_id == campaign_id)).all()
+    ]
+    for doc_id in doc_ids:
+        delete_document(doc_id, session)
+
+    for cs in session.exec(select(models.ChatSession).where(models.ChatSession.campaign_id == campaign_id)).all():
+        for m in session.exec(select(models.ChatMessage).where(models.ChatMessage.chat_session_id == cs.id)).all():
+            session.delete(m)
+        session.delete(cs)
+
+    for i in session.exec(select(models.Illustration).where(models.Illustration.campaign_id == campaign_id)).all():
+        session.delete(i)
+
+    for e in session.exec(select(models.Export).where(models.Export.campaign_id == campaign_id)).all():
+        session.delete(e)
+
+    for ev in session.exec(select(models.ChangeEvent).where(models.ChangeEvent.campaign_id == campaign_id)).all():
+        session.delete(ev)
+
+    session.delete(campaign)
+    session.commit()
+    return {"status": "deleted", "campaign_id": campaign_id, "campaign_name": campaign_name, "deleted_documents": len(doc_ids)}
+
+
 _IMAGE_URL_KEYS = ("url", "image_url", "file_url", "public_url", "cdn_url", "src", "href")
 
 
