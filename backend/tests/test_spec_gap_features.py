@@ -379,6 +379,43 @@ def test_delete_document_removes_links_and_nulls_embedded_illustration(client):
     assert client.get(f"/links/{link['id']}").status_code == 404
 
 
+def test_delete_document_with_linked_change_event_does_not_hit_fk_violation(client):
+    """
+    Regression test for a real production bug: creating a link always
+    records a LINK_CREATED ChangeEvent with link_id set (a real FK to
+    documentlink.id). Deleting a document that owns that link deletes the
+    link too -- on real Postgres, with the ChangeEvent row still pointing at
+    it, that raised sqlalchemy.exc.IntegrityError / ForeignKeyViolation.
+    conftest.py's client fixture now enables SQLite's foreign_keys PRAGMA
+    specifically so this class of bug fails here instead of in prod.
+    """
+    campaign = _make_campaign(client)
+    a = _make_doc(client, campaign["id"], "npc", "Villain")
+    b = _make_doc(client, campaign["id"], "location", "Lair")
+    link = client.post("/links", json={"source_document_id": a["id"], "target_document_id": b["id"]}).json()
+
+    resp = client.delete(f"/documents/{a['id']}")
+    assert resp.status_code == 200, resp.text
+    assert client.get(f"/links/{link['id']}").status_code == 404
+
+    # the LINK_CREATED audit event survives, just detached from the now-gone link
+    events = client.get(f"/campaigns/{campaign['id']}/events").json()
+    link_events = [e for e in events if e["event_type"] == "link_created"]
+    assert len(link_events) == 1
+    assert link_events[0]["link_id"] is None
+
+
+def test_delete_link_endpoint_does_not_hit_fk_violation(client):
+    campaign = _make_campaign(client)
+    a = _make_doc(client, campaign["id"], "npc", "Villain")
+    b = _make_doc(client, campaign["id"], "location", "Lair")
+    link = client.post("/links", json={"source_document_id": a["id"], "target_document_id": b["id"]}).json()
+
+    resp = client.delete(f"/links/{link['id']}")
+    assert resp.status_code == 200, resp.text
+    assert client.get(f"/links/{link['id']}").status_code == 404
+
+
 def test_delete_campaign_cascades_everything(client):
     campaign = _make_campaign(client)
     bible = _make_doc(client, campaign["id"], "campaign_bible", "The Bible")
