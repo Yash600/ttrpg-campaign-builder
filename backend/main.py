@@ -37,6 +37,7 @@ Endpoint groups:
 
 from __future__ import annotations
 
+import base64
 import io
 import logging
 import os
@@ -125,6 +126,56 @@ def _local_image_url(local_image_path: str | None) -> str | None:
         return None
     base = os.environ.get("PUBLIC_BACKEND_BASE", "http://localhost:8001").strip().rstrip("/")
     return f"{base}/static/illustrations/{local_image_path}"
+
+
+_IMAGE_EXT_MIME = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}
+
+
+def _inline_local_illustration_images(html: str) -> str:
+    """
+    Rewrites every embedded illustration's <img src="{PUBLIC_BACKEND_BASE}/
+    static/illustrations/<file>"> into a base64 data: URI before this HTML
+    is handed to SuperDocs' export API (client.export, used by both
+    export_document and export_campaign below).
+
+    Why this has to happen here: SuperDocs' export pipeline runs in
+    SuperDocs' own cloud and fetches every <img> src itself, server-side,
+    to bake the actual image into the generated docx/pdf. PUBLIC_BACKEND_BASE
+    is this app's own backend (http://localhost:8001 for local dev) --
+    reachable from the browser on this machine, but not from SuperDocs'
+    servers. So an exported file would otherwise come back with the
+    illustration silently missing, even though the identical HTML renders
+    it fine in the app itself (see the ILLUSTRATIONS_DIR comment above for
+    why local hosting was chosen over SuperDocs' own returned image URL in
+    the first place -- that one has a separate ACL bug of its own).
+
+    We already hold these bytes on disk (ILLUSTRATIONS_DIR), so inlining
+    them as a data URI removes SuperDocs' need to fetch anything at all --
+    same fix as the campaign zip export's Assets/ folder already applies,
+    just for the HTML that gets converted to a document instead of a
+    zip entry.
+    """
+    base = os.environ.get("PUBLIC_BACKEND_BASE", "http://localhost:8001").strip().rstrip("/")
+    prefix = f"{base}/static/illustrations/"
+    if prefix not in html:
+        return html
+
+    pattern = re.compile(re.escape(prefix) + r'([A-Za-z0-9._-]+)')
+
+    def _replace(match: "re.Match[str]") -> str:
+        filename = match.group(1)
+        local_path = os.path.join(ILLUSTRATIONS_DIR, filename)
+        try:
+            with open(local_path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            return match.group(0)  # can't read it locally -- leave the original URL rather than break the src
+        ext = (filename.rsplit(".", 1)[-1] or "png").lower()
+        mime = _IMAGE_EXT_MIME.get(ext, "image/png")
+        b64 = base64.b64encode(raw).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+
+    return pattern.sub(_replace, html)
 
 
 def get_client() -> SuperDocsClient:
@@ -2005,7 +2056,16 @@ def campaign_assistant(
         client.upload_document_base64(
             filename="assistant-draft.html", html_or_bytes="<p></p>", session_id=sd_session_id, return_html=False, is_html_text=True
         )
-        resp = client.chat(session_id=sd_session_id, message=body.message, document_html="<p></p>")
+        # approval_mode is required here, not optional: without it, this call
+        # relies on whatever SuperDocs' server-side default happens to be for
+        # /v1/chat, which in practice does not reliably return
+        # document_changes.updated_html for a from-scratch draft against a
+        # blank "<p></p>" document -- observed as a silent empty-content
+        # response (no SuperDocsError, just nothing to show) for perfectly
+        # reasonable prompts. Passing "approve_all" explicitly is what the
+        # synchronous /v1/chat endpoint needs to actually apply the edit and
+        # return it in one round trip, matching chat()'s own docstring.
+        resp = client.chat(session_id=sd_session_id, message=body.message, document_html="<p></p>", approval_mode="approve_all")
     except SuperDocsError as e:
         assistant_msg = models.ChatMessage(chat_session_id=chat_session.id, role=models.ChatRole.ASSISTANT, content=f"SuperDocs error: {e}")
         session.add(assistant_msg)
@@ -2503,7 +2563,12 @@ def export_document(document_id: str, format: str = Query("docx"), client: Super
         # source of truth, including any manual saves) rather than by
         # session_id, which only reflects whatever SuperDocs' own session
         # last saw -- a manual edit never round-trips through SuperDocs.
-        content = client.export(html=active.content_html, fmt=format, filename=_safe_filename(doc.title, format))
+        # Inline any locally-hosted illustration first -- see
+        # _inline_local_illustration_images' docstring for why a plain
+        # localhost <img src> would otherwise export with the image missing.
+        content = client.export(
+            html=_inline_local_illustration_images(active.content_html), fmt=format, filename=_safe_filename(doc.title, format)
+        )
     except SuperDocsError as e:
         raise HTTPException(502, f"export failed: {e}")
     fname = _safe_filename(doc.title, format)
@@ -2592,7 +2657,14 @@ def export_campaign(campaign_id: str, format: str = Query("docx"), session: Sess
                     # html= exports our DB's active-version content directly
                     # (source of truth, includes manual saves) rather than
                     # relying on SuperDocs' own last-seen session state.
-                    content = client.export(html=active.content_html, fmt=format, filename=_safe_filename(d.title, format))
+                    # Same local-image inlining as the single-document export
+                    # path -- without it, a character/NPC/location's embedded
+                    # portrait would be missing from its own docx/pdf inside
+                    # the zip, even though the separate Assets/ folder below
+                    # still has the raw bytes.
+                    content = client.export(
+                        html=_inline_local_illustration_images(active.content_html), fmt=format, filename=_safe_filename(d.title, format)
+                    )
                 except SuperDocsError:
                     continue
                 fname = _numbered_filename(idx, d.title, format)

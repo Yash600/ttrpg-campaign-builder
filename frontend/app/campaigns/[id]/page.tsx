@@ -81,9 +81,17 @@ export default function CampaignWorkspacePage() {
   const [ceBusy, setCeBusy] = useState(false);
   const [deletingCampaign, setDeletingCampaign] = useState(false);
 
+  const [initialLoadError, setInitialLoadError] = useState<string | null>(null);
+
   const refreshAll = useCallback(() => {
     if (!campaignId) return;
-    api.getCampaign(campaignId).then(setCampaign).catch((e) => setError(String(e)));
+    api
+      .getCampaign(campaignId)
+      .then((c) => {
+        setCampaign(c);
+        setInitialLoadError(null);
+      })
+      .catch((e) => setInitialLoadError(String(e)));
     api.listCampaignDocuments(campaignId).then(setDocuments).catch(() => {});
     api.listCharacters(campaignId).then(setCharacters).catch(() => {});
     api.listNPCs(campaignId).then(setNpcs).catch(() => {});
@@ -160,6 +168,21 @@ export default function CampaignWorkspacePage() {
   }
 
   if (!campaign) {
+    if (initialLoadError) {
+      return (
+        <div className="card" style={{ borderColor: "var(--danger)", margin: "24px 0" }}>
+          <strong>Couldn't load this campaign.</strong>
+          <p style={{ margin: "8px 0 0", color: "var(--text-muted)" }}>{initialLoadError}</p>
+          <p style={{ margin: "8px 0 0", color: "var(--text-muted)", fontSize: 13 }}>
+            Usually means the backend isn't reachable right now (not running, still starting up, or a slow/cold database
+            connection) rather than a problem with this campaign.
+          </p>
+          <button className="btn primary" onClick={refreshAll} style={{ marginTop: 10 }}>
+            Retry
+          </button>
+        </div>
+      );
+    }
     return <p>Loading campaign…</p>;
   }
 
